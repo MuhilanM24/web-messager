@@ -285,13 +285,6 @@
     const googleSignInBtn = document.getElementById('googleSignIn');
     const statusEl = document.getElementById('status');
 
-    // Register service worker for push notifications
-    if ('serviceWorker' in navigator) {
-      navigator.serviceWorker.register('/firebase-messaging-sw.js')
-        .then(reg => console.log('SW registered:', reg.scope))
-        .catch(err => console.warn('SW registration failed:', err));
-    }
-
     function setStatus(msg, type = 'info') {
       statusEl.textContent = msg;
       statusEl.className = 'status-msg show ' + type;
