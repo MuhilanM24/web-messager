@@ -34,7 +34,8 @@
     });
     return Promise.race([promise, limit]).finally(() => clearTimeout(timer));
   }
-    const bridgeReady = new Promise(resolve => {
+
+  const bridgeReady = new Promise(resolve => {
     window.median_library_ready = () => resolve(window.median || window.gonative);
     if (window.median || window.gonative) window.median_library_ready();
   });
@@ -64,7 +65,13 @@
       await event.prompt();
     };
   });
-      const current = auth.currentUser;
+
+  function validationError(code) {
+    return Object.assign(new Error(code), {code: 'worker/' + code});
+  }
+  async function send(action, fields) {
+    if (!configured) throw validationError('missing-url');
+    const current = auth.currentUser;
     if (!current) throw validationError('sign-in');
     const idToken = await current.getIdToken();
     if (auth.currentUser?.uid !== current.uid) throw validationError('sign-in');
@@ -144,6 +151,7 @@
     native.enableForegroundBanners?.();
     await sync();
   }
+
   async function setupBrowser(ask) {
     if (!window.isSecureContext) {
       show('error', 'Open this site over HTTPS to enable browser notifications.');
@@ -257,6 +265,7 @@
     localStorage.clear();
     location.href = 'index.html';
   }
+
   window.MessengerPush = {
     logout, settings, notify,
     get ready() { return ready; },
