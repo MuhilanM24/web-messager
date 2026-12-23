@@ -34,8 +34,7 @@
     });
     return Promise.race([promise, limit]).finally(() => clearTimeout(timer));
   }
-
-  const bridgeReady = new Promise(resolve => {
+    const bridgeReady = new Promise(resolve => {
     window.median_library_ready = () => resolve(window.median || window.gonative);
     if (window.median || window.gonative) window.median_library_ready();
   });
@@ -65,13 +64,7 @@
       await event.prompt();
     };
   });
-
-  function validationError(code) {
-    return Object.assign(new Error(code), {code: 'worker/' + code});
-  }
-  async function send(action, fields) {
-    if (!configured) throw validationError('missing-url');
-    const current = auth.currentUser;
+      const current = auth.currentUser;
     if (!current) throw validationError('sign-in');
     const idToken = await current.getIdToken();
     if (auth.currentUser?.uid !== current.uid) throw validationError('sign-in');
@@ -85,7 +78,12 @@
         body: JSON.stringify({action, ...fields})
       });
       const result = await response.json();
-      if (!response.ok || !result.data) throw validationError(result.error || 'unavailable');
+      if (!response.ok || !result.data) {
+        if (action === 'test' && result.error === 'fcm-access' && result.reason) {
+          throw validationError(result.reason);
+        }
+        throw validationError(result.error || 'unavailable');
+      }
       return result.data;
     } catch (error) {
       if (error.code?.startsWith?.('worker/')) throw error;
@@ -146,7 +144,6 @@
     native.enableForegroundBanners?.();
     await sync();
   }
-
   async function setupBrowser(ask) {
     if (!window.isSecureContext) {
       show('error', 'Open this site over HTTPS to enable browser notifications.');
@@ -184,8 +181,9 @@
 
   function reportFailure(err) {
     if (loggingOut) return;
-    ready = false;
-    console.warn('Push registration failed', err.code || err.name);
+    const registered = ready && ['worker/fcm-access', 'worker/fcm-iam', 'worker/fcm-scope', 'worker/fcm-disabled', 'worker/fcm-send'].includes(err.code);
+    ready = registered;
+    console.warn(registered ? 'Test delivery failed' : 'Push registration failed', err.code || err.name);
     if (err.code?.startsWith?.('worker/')) {
       const reason = {
         'missing-url': 'Set the public Worker URL in push-config.js first.',
@@ -198,11 +196,15 @@
         'firestore-quota': 'The Firestore quota has been reached. Try again later.',
         'expired-device': 'Register this device again.',
         'device-limit': 'Sign out on an old device first. This account has ten registered devices.',
-        'fcm-access': 'Check the Firebase Cloud Messaging API permission for the Worker.',
+        'fcm-access': 'Firebase refused the test (403). Check the Worker’s messaging role and the Firebase Cloud Messaging API.',
+        'fcm-iam': 'Google denied the send permission. Check Firebase Cloud Messaging API Admin on the Worker service account.',
+        'fcm-disabled': 'Google reports a disabled API. Check Firebase Cloud Messaging API (fcm.googleapis.com) in web-messager-533ae.',
+        'fcm-scope': 'Google rejected the OAuth scope. Check the Worker’s firebase.messaging authorization scope.',
+        'fcm-sender': 'This device token belongs to a different sender. Check sender ID 466370688536 in the app and service worker, then sign out and register again.',
         'fcm-send': 'Firebase rejected this delivery. Check the Firebase project and device token.',
         'origin': 'Use the production GitHub Pages site for this project.'
       }[err.code.slice(7)];
-      show('error', reason || 'Cannot reach the notification Worker. Check push-config.js and the Worker deployment.', 'Retry');
+      show('error', reason || 'Cannot reach the notification Worker. Check push-config.js and the Worker deployment.', registered ? null : 'Retry');
     } else if (isApp()) {
       show('error', 'Check the Median JavaScript Bridge and Firebase Cloud Messaging plugin, then retry with the rebuilt app.', 'Retry');
     } else {
@@ -255,7 +257,6 @@
     localStorage.clear();
     location.href = 'index.html';
   }
-
   window.MessengerPush = {
     logout, settings, notify,
     get ready() { return ready; },
