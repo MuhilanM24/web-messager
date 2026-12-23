@@ -29,6 +29,7 @@ firebase.initializeApp({
 function display(data) {
   const options = {
     body: data.body, tag: data.tag,
+    icon: new URL('icon-192.png', self.registration.scope).href,
     data: { messengerId: data.notificationId || '' }
   };
   if (data.sound === 'false') options.silent = true;
@@ -43,4 +44,13 @@ firebase.messaging().onBackgroundMessage(payload => {
 
 self.addEventListener('message', event => {
   if (event.data?.type === 'show-push') event.waitUntil(display(event.data.data));
+});
+
+// Network-only navigation. Do not cache personal data on shared devices.
+self.addEventListener('fetch', event => {
+  if (event.request.mode !== 'navigate' || !event.request.url.startsWith(self.registration.scope)) return;
+  event.respondWith(fetch(event.request).catch(() => new Response(
+    '<meta name="viewport" content="width=device-width"><title>Secure Messenger</title><h2>Secure Messenger is offline</h2><p>Reconnect to load your chats.</p><a href="">Try again</a>',
+    {headers:{'Content-Type':'text/html; charset=utf-8'}}
+  )));
 });
