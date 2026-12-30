@@ -471,7 +471,8 @@
         <div class="call-info-name" id="callInfoName">User</div>
         <div class="call-info-sub" id="callInfoSub">Calling...</div>
       </div>
-      <video id="remoteVideo" autoplay playsinline></video>
+      <audio id="remoteAudio" autoplay></audio>
+      <video id="remoteVideo" muted autoplay playsinline></video>
       <video id="localVideo" autoplay playsinline muted></video>
     </div>
     <div class="call-controls">
@@ -1054,36 +1055,10 @@
     let unsubCandidates = null, unsubRoom = null;
     let currentCallType = 'video';
 
-    async function startLocalMedia(callType) {
-      const constraints = callType === 'audio' ? { audio: true, video: false } : { audio: true, video: true };
-      localStream = await navigator.mediaDevices.getUserMedia(constraints);
-      localVideo.srcObject = localStream;
-      const isAudio = callType === 'audio';
-      localVideo.style.display = isAudio ? 'none' : 'block';
-      remoteVideo.style.display = isAudio ? 'none' : 'block';
-      document.getElementById('callInfoCenter').style.display = isAudio ? 'block' : 'none';
-      toggleCamBtn.style.opacity = isAudio ? '0.4' : '1';
-      remoteStream = new MediaStream();
-      remoteVideo.srcObject = remoteStream;
-    }
+    const remoteAudio = document.getElementById('remoteAudio');
 
-    async function createPeerConnection() {
-      pc = new RTCPeerConnection(rtcConfig);
-      localStream.getTracks().forEach(track => pc.addTrack(track, localStream));
-      pc.ontrack = e => e.streams[0].getTracks().forEach(t => remoteStream.addTrack(t));
-      pc.onicecandidate = async e => {
-        if (!e.candidate || !roomRef) return;
-        await roomRef.collection(caller ? 'callerCandidates' : 'calleeCandidates').add(e.candidate.toJSON());
-      };
-    }
-
-    async function createRoomAndSendLink(callType) {
-      currentCallType = callType;
-      const roomId = chatId + '_' + callType + '_' + Date.now();
-      roomRef = db.collection('rooms').doc(roomId);
+    async function sendCallLink(roomId, callType) {
       const now = firebase.firestore.FieldValue.serverTimestamp();
-      await roomRef.set({ chatId, createdAt: now, createdBy: userUID, type: callType });
-
       const expiresAt = Date.now() + 10 * 60 * 1000;
       const savedMessage = await db.collection('chats').doc(chatId).collection('messages').add({
         senderId: userUID,
@@ -1100,11 +1075,36 @@
         lastMessageAt: now, lastSenderId: userUID
       }, { merge: true });
 
-      await joinCallRoom(roomId, true, callType);
+    }
+
+    function createRoomAndSendLink(type) {
+      return joinCallRoom(chatId + '_' + type + '_' + Date.now(), true, type);
     }
 
     async function joinCallRoom(roomId, isCaller = false, callType = 'video') {
+      if (pc) return;
+      const room = db.collection('rooms').doc(roomId);
+      const status = document.getElementById('callTopStatus');
+      let peer;
+      function fail(error) {
+        if (pc !== peer) return;
+        console.error('Call error:', error);
+        endCall(Boolean(roomRef));
+        alert('Unable to connect: ' + error.message);
+      }
+      function listenForCandidates() {
+        if (pc !== peer) return;
+        unsubCandidates = room.collection(isCaller ? 'calleeCandidates' : 'callerCandidates')
+          .onSnapshot(snapshot => {
+            for (const change of snapshot.docChanges()) {
+              if (change.type === 'added' && pc === peer) {
+                peer.addIceCandidate(change.doc.data()).catch(error => console.warn('ICE candidate:', error));
+              }
+            }
+          }, fail);
+      }
       try {
+        peer = pc = new RTCPeerConnection(rtcConfig);
         currentCallType = callType;
         callOverlay.classList.add('active');
 
@@ -1122,88 +1122,126 @@
           avatarEl.textContent = displayName[0]?.toUpperCase() || 'U';
         }
 
-        await startLocalMedia(callType);
-        await createPeerConnection();
-
-        caller = isCaller;
-        roomRef = db.collection('rooms').doc(roomId);
-
-        const snap = await roomRef.get();
-        if (!snap.exists && isCaller) {
-          await roomRef.set({ chatId, type: callType, createdAt: firebase.firestore.FieldValue.serverTimestamp(), createdBy: userUID }, { merge: true });
-        } else if (!snap.exists && !isCaller) {
-          alert('Call not found.'); endCall(false); return;
+        if (!navigator.mediaDevices?.getUserMedia) throw new Error('Calls require HTTPS or localhost.');
+        const video = callType === 'video';
+        const stream = await navigator.mediaDevices.getUserMedia({ audio: true, video });
+        if (pc !== peer) {
+          stream.getTracks().forEach(track => track.stop());
+          return;
         }
-
-        if (isCaller) {
-          const offer = await pc.createOffer();
-          await pc.setLocalDescription(offer);
-          await roomRef.set({ offer: { type: offer.type, sdp: offer.sdp }, type: callType }, { merge: true });
-          unsubRoom = roomRef.onSnapshot(async s => {
-            const d = s.data();
-            if (!d) return;
-            if (d.ended) { endCall(false); return; }
-            if (!pc.currentRemoteDescription && d.answer) {
-              await pc.setRemoteDescription(new RTCSessionDescription(d.answer));
-              document.getElementById('callTopStatus').textContent = 'Connected';
-            }
-          });
-        } else {
-          const data = snap.data();
-          if (!data.offer) { alert('Call not ready.'); endCall(false); return; }
-          await pc.setRemoteDescription(new RTCSessionDescription(data.offer));
-          const answer = await pc.createAnswer();
-          await pc.setLocalDescription(answer);
-          await roomRef.set({ answer: { type: answer.type, sdp: answer.sdp } }, { merge: true });
-          unsubRoom = roomRef.onSnapshot(s => {
-            const d = s.data();
-            if (!d) return;
-            if (d.ended) { endCall(false); return; }
-            document.getElementById('callTopStatus').textContent = 'Connected';
-          });
-        }
-
-        unsubCandidates = roomRef.collection(isCaller ? 'calleeCandidates' : 'callerCandidates')
-          .onSnapshot(s => {
-            s.docChanges().forEach(ch => {
-              if (ch.type === 'added' && pc) pc.addIceCandidate(new RTCIceCandidate(ch.doc.data()));
+        localStream = stream;
+        localVideo.srcObject = stream;
+        localVideo.style.display = remoteVideo.style.display = video ? 'block' : 'none';
+        document.getElementById('callInfoCenter').style.display = video ? 'none' : 'block';
+        toggleCamBtn.disabled = !video;
+        stream.getTracks().forEach(track => peer.addTrack(track, stream));
+        remoteStream = new MediaStream();
+        remoteAudio.srcObject = remoteStream;
+        if (video) remoteVideo.srcObject = remoteStream;
+        peer.ontrack = ({ track }) => {
+          if (pc !== peer) return;
+          remoteStream.addTrack(track);
+          const player = track.kind === 'audio' ? remoteAudio : remoteVideo;
+          player.play().catch(() => {
+            if (pc !== peer) return;
+            status.textContent = 'Tap to play call';
+            status.onclick = () => player.play().then(() => {
+              status.onclick = null;
+              status.textContent = 'Connected';
             });
           });
+        };
+        peer.onconnectionstatechange = () => {
+          if (pc !== peer) return;
+          if (peer.connectionState === 'failed') fail(new Error('Network connection failed.'));
+          if (peer.connectionState === 'connected' && !status.onclick) status.textContent = 'Connected';
+        };
+        peer.onicecandidate = ({ candidate }) => {
+          if (candidate && pc === peer) {
+            room.collection(isCaller ? 'callerCandidates' : 'calleeCandidates')
+              .add(candidate.toJSON()).catch(fail);
+          }
+        };
 
-      } catch(e) {
-        console.error('Call error:', e);
-        alert('Unable to connect: ' + e.message);
-        endCall(true);
+        if (isCaller) {
+          const offer = await peer.createOffer();
+          if (pc !== peer) return;
+          await room.set({ chatId, createdBy: userUID, type: callType,
+            createdAt: firebase.firestore.FieldValue.serverTimestamp(),
+            offer: { type: offer.type, sdp: offer.sdp } });
+          if (pc !== peer) { await room.delete(); return; }
+          caller = true;
+          roomRef = room;
+          await peer.setLocalDescription(offer);
+          if (pc !== peer) return;
+          status.textContent = 'Waiting for answer…';
+        } else {
+          const snap = await room.get();
+          if (pc !== peer) return;
+          const data = snap.data();
+          if (!data?.offer || data.ended || data.answer || data.createdBy === userUID ||
+              data.chatId !== chatId || data.type !== callType) throw new Error('Call unavailable.');
+          await peer.setRemoteDescription(data.offer);
+          const answer = await peer.createAnswer();
+          await peer.setLocalDescription(answer);
+          if (pc !== peer) return;
+          roomRef = room;
+          await room.update({ answer: { type: answer.type, sdp: answer.sdp } });
+          listenForCandidates();
+        }
+        if (pc !== peer) return;
+        let answering = false;
+        unsubRoom = room.onSnapshot(async snap => {
+          if (pc !== peer) return;
+          const data = snap.data();
+          if (!data || data.ended) return endCall(false);
+          if (isCaller && data.answer && !answering) {
+            answering = true;
+            try {
+              await peer.setRemoteDescription(data.answer);
+              // Firestore replays existing candidates on the first snapshot.
+              listenForCandidates();
+            } catch (error) { fail(error); }
+          }
+        }, fail);
+        if (isCaller) await sendCallLink(roomId, callType);
+      } catch (error) {
+        if (!peer) alert(error.message);
+        else fail(error);
       }
     }
 
     async function endCall(sendEndSignal = true) {
       callOverlay.classList.remove('active');
-      const missed = Boolean(sendEndSignal && roomRef && caller && pc?.localDescription && !pc.currentRemoteDescription);
-      if (sendEndSignal && roomRef) {
-        try { await roomRef.set({ ended: true }, { merge: true }); } catch {}
-      }
+      const room = roomRef;
+      const owner = caller;
+      const missed = sendEndSignal && owner && pc?.localDescription && !pc.remoteDescription;
+      roomRef = null;
+      caller = false;
+      document.getElementById('callTopStatus').onclick = null;
+      localVideo.srcObject = remoteVideo.srcObject = remoteAudio.srcObject = null;
       if (unsubRoom) { unsubRoom(); unsubRoom = null; }
       if (unsubCandidates) { unsubCandidates(); unsubCandidates = null; }
       if (pc) { pc.getSenders().forEach(s => s.track?.stop()); pc.close(); pc = null; }
       if (localStream) { localStream.getTracks().forEach(t => t.stop()); localStream = null; }
       if (remoteStream) { remoteStream.getTracks().forEach(t => t.stop()); remoteStream = null; }
-      if (roomRef && caller) {
-        try {
-          const cc = await roomRef.collection('calleeCandidates').get();
-          cc.forEach(d => d.ref.delete());
-          const oc = await roomRef.collection('callerCandidates').get();
-          oc.forEach(d => d.ref.delete());
-          if (missed) await MessengerPush.notify('missed', roomRef.id, chatId);
-          await roomRef.delete();
-        } catch {}
-      }
-      roomRef = null; caller = false;
       micEnabled = true; camEnabled = true;
       toggleMicBtn.textContent = '🎙️';
       toggleCamBtn.textContent = '📷';
       toggleMicBtn.classList.remove('muted');
       toggleCamBtn.classList.remove('muted');
+      if (!room) return;
+      try {
+        if (sendEndSignal) await room.update({ ended: true });
+        if (owner) {
+          for (const name of ['calleeCandidates', 'callerCandidates']) {
+            const snapshot = await room.collection(name).get();
+            await Promise.all(snapshot.docs.map(doc => doc.ref.delete()));
+          }
+          if (missed) void MessengerPush.notify('missed', room.id, chatId);
+          await room.delete();
+        }
+      } catch (error) { console.warn('Call cleanup:', error); }
     }
 
     videoBtn.onclick = () => { if (chatId) createRoomAndSendLink('video'); };
