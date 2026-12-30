@@ -11,6 +11,7 @@
   <script src="https://www.gstatic.com/firebasejs/10.14.1/firebase-auth-compat.js"></script>
   <script src="https://www.gstatic.com/firebasejs/10.14.1/firebase-firestore-compat.js"></script>
   <script src="https://www.gstatic.com/firebasejs/10.14.1/firebase-messaging-compat.js"></script>
+  <script src="direct-call.js"></script>
   <script src="push-config.js"></script>
   <script defer src="push.js"></script>
   <script src="https://www.gstatic.com/firebasejs/10.14.1/firebase-storage-compat.js"></script>
@@ -1047,12 +1048,10 @@
     const toggleCamBtn = document.getElementById('toggleCamBtn');
     const hangupBtn = document.getElementById('hangupBtn');
 
-    const rtcConfig = { iceServers: [{ urls: 'stun:stun.l.google.com:19302' }] };
-
+    let callSession = null;
     let pc = null, localStream = null, remoteStream = null;
     let roomRef = null, caller = false;
     let micEnabled = true, camEnabled = true;
-    let unsubCandidates = null, unsubRoom = null;
     let currentCallType = 'video';
 
     const remoteAudio = document.getElementById('remoteAudio');
@@ -1092,19 +1091,8 @@
         endCall(Boolean(roomRef));
         alert('Unable to connect: ' + error.message);
       }
-      function listenForCandidates() {
-        if (pc !== peer) return;
-        unsubCandidates = room.collection(isCaller ? 'calleeCandidates' : 'callerCandidates')
-          .onSnapshot(snapshot => {
-            for (const change of snapshot.docChanges()) {
-              if (change.type === 'added' && pc === peer) {
-                peer.addIceCandidate(change.doc.data()).catch(error => console.warn('ICE candidate:', error));
-              }
-            }
-          }, fail);
-      }
       try {
-        peer = pc = new RTCPeerConnection(rtcConfig);
+        peer = pc = new RTCPeerConnection(DirectCall.config);
         currentCallType = callType;
         callOverlay.classList.add('active');
 
@@ -1151,60 +1139,13 @@
             });
           });
         };
-        peer.onconnectionstatechange = () => {
-          if (pc !== peer) return;
-          if (peer.connectionState === 'failed') fail(new Error('Network connection failed.'));
-          if (peer.connectionState === 'connected' && !status.onclick) status.textContent = 'Connected';
-        };
-        peer.onicecandidate = ({ candidate }) => {
-          if (candidate && pc === peer) {
-            room.collection(isCaller ? 'callerCandidates' : 'calleeCandidates')
-              .add(candidate.toJSON()).catch(fail);
-          }
-        };
-
-        if (isCaller) {
-          const offer = await peer.createOffer();
-          if (pc !== peer) return;
-          await room.set({ chatId, createdBy: userUID, type: callType,
-            createdAt: firebase.firestore.FieldValue.serverTimestamp(),
-            offer: { type: offer.type, sdp: offer.sdp } });
-          if (pc !== peer) { await room.delete(); return; }
-          caller = true;
-          roomRef = room;
-          await peer.setLocalDescription(offer);
-          if (pc !== peer) return;
-          status.textContent = 'Waiting for answer…';
-        } else {
-          const snap = await room.get();
-          if (pc !== peer) return;
-          const data = snap.data();
-          if (!data?.offer || data.ended || data.answer || data.createdBy === userUID ||
-              data.chatId !== chatId || data.type !== callType) throw new Error('Call unavailable.');
-          await peer.setRemoteDescription(data.offer);
-          const answer = await peer.createAnswer();
-          await peer.setLocalDescription(answer);
-          if (pc !== peer) return;
-          roomRef = room;
-          await room.update({ answer: { type: answer.type, sdp: answer.sdp } });
-          listenForCandidates();
-        }
-        if (pc !== peer) return;
-        let answering = false;
-        unsubRoom = room.onSnapshot(async snap => {
-          if (pc !== peer) return;
-          const data = snap.data();
-          if (!data || data.ended) return endCall(false);
-          if (isCaller && data.answer && !answering) {
-            answering = true;
-            try {
-              await peer.setRemoteDescription(data.answer);
-              // Firestore replays existing candidates on the first snapshot.
-              listenForCandidates();
-            } catch (error) { fail(error); }
-          }
-        }, fail);
-        if (isCaller) await sendCallLink(roomId, callType);
+        callSession = DirectCall.session({
+          peer, room, isCaller, chatId, userUID, callType, status, fail,
+          ready() { roomRef = room; caller = isCaller; },
+          ended() { endCall(false); }
+        });
+        await callSession.start();
+        if (pc === peer && isCaller) await sendCallLink(roomId, callType);
       } catch (error) {
         if (!peer) alert(error.message);
         else fail(error);
@@ -1220,8 +1161,8 @@
       caller = false;
       document.getElementById('callTopStatus').onclick = null;
       localVideo.srcObject = remoteVideo.srcObject = remoteAudio.srcObject = null;
-      if (unsubRoom) { unsubRoom(); unsubRoom = null; }
-      if (unsubCandidates) { unsubCandidates(); unsubCandidates = null; }
+      callSession?.stop();
+      callSession = null;
       if (pc) { pc.getSenders().forEach(s => s.track?.stop()); pc.close(); pc = null; }
       if (localStream) { localStream.getTracks().forEach(t => t.stop()); localStream = null; }
       if (remoteStream) { remoteStream.getTracks().forEach(t => t.stop()); remoteStream = null; }
